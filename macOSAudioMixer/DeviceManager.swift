@@ -128,7 +128,8 @@ class DeviceManager: ObservableObject {
             if deviceSupportsStreams(deviceID: deviceID, scope: scope) {
                 // Get the device name
                 let name = getDeviceName(deviceID: deviceID)
-                devices.append(AudioDevice(id: deviceID, name: name, isInput: isInput))
+                let uid = getDeviceUID(deviceID: deviceID) ?? "id-\(deviceID)"
+                devices.append(AudioDevice(id: deviceID, uid: uid, name: name, isInput: isInput))
             }
         }
         
@@ -160,6 +161,22 @@ class DeviceManager: ObservableObject {
         let bufferList = bufferListPointer.withMemoryRebound(to: AudioBufferList.self, capacity: 1) { $0.pointee }
         
         return bufferList.mNumberBuffers > 0
+    }
+    
+    // Persistent, reboot-stable identifier (unlike AudioObjectID, which can change)
+    private func getDeviceUID(deviceID: AudioObjectID) -> String? {
+        var uid: CFString? = nil
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        let status = withUnsafeMutablePointer(to: &uid) { pointer in
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, pointer)
+        }
+        guard status == kAudioHardwareNoError, let cfUID = uid else { return nil }
+        return cfUID as String
     }
     
     // Helper function to get the device's human-readable name

@@ -13,19 +13,20 @@ import Foundation
  * A model struct representing a Core Audio device.
  */
 struct AudioDevice: Identifiable, Hashable {
-    // Unique identifier for use in SwiftUI lists and Core Audio calls
+    // Core Audio object ID (only valid for the current session; used for Core Audio calls)
     let id: AudioObjectID
+    // Persistent device UID (stable across reboots / re-plugs; used for saving settings)
+    let uid: String
     // Human-readable name
     let name: String
     // For convenience: is it an input device?
     let isInput: Bool
     
-    // Conformance to Hashable
     static func == (lhs: AudioDevice, rhs: AudioDevice) -> Bool {
-        return lhs.id == rhs.id
+        return lhs.uid == rhs.uid && lhs.id == rhs.id
     }
     
     func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
+        hasher.combine(uid)
     }
 }

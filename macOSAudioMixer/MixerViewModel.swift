@@ -8,349 +8,430 @@
 import Foundation
 import Combine
 import CoreAudio
+import AppKit
 
-// MARK: - Keys Namespace
-private enum Keys {
-    static let masterOutputKey = "selectedMasterOutputDeviceID"
-    static let monitorOutputKey = "selectedMonitorOutputDeviceID"
-    static let inputDevicesKey = "selectedInputDeviceIDs"
-    static let inputVolumesKey = "inputVolumes"
-    static let inputMutesKey = "inputMutes"
-    static let masterVolumeKey = "masterVolume"
-    static let isMasterMutedKey = "isMasterMuted"
-    static let monitorVolumeKey = "monitorVolume"
-    static let isMonitorMutedKey = "isMonitorMuted"
+private let stateKey = "mixerState.v2"
+
+/// Meter values live in their own object so 20 Hz updates only redraw the meter bars.
+final class LevelModel: ObservableObject {
+    /// Smoothed 0...1 values keyed by "in:<uid>", "master", "mon:<uuid>".
+    @Published var levels: [String: Float] = [:]
 }
 
+/// Owns all user-facing state. The UI edits `state`; `reconcile()` then makes the audio engine
+/// match it (adding/removing inputs, switching outputs, applying levels). Because devices are
+/// referenced by UID, unplugging a device pauses it and re-plugging resumes it automatically.
 class MixerViewModel: ObservableObject {
     
-    @Published var deviceManager = DeviceManager()
-    @Published var audioEngine = AudioEngine()
-    
-    // Track selected devices
-    @Published var selectedInputDevices: Set<AudioDevice> = [] { didSet { saveStateDebounced() } }
-    
-    // Track Volume Levels (Key: AudioObjectID, Value: 0.0 to 1.0)
-    @Published var inputVolumes: [AudioObjectID: Float] = [:] { didSet { saveStateDebounced() } }
-    // Track Mute State (Key: AudioObjectID, Value: Bool)
-    @Published var inputMuted: [AudioObjectID: Bool] = [:] { didSet { saveStateDebounced() } }
-    
-    // Output Volumes & Mute
-    @Published var masterVolume: Float = 0.25 { didSet { saveStateDebounced() } }
-    @Published var isMasterMuted: Bool = false { didSet { saveStateDebounced() } }
-    
-    @Published var monitorVolume: Float = 0.25 { didSet { saveStateDebounced() } }
-    @Published var isMonitorMuted: Bool = false { didSet { saveStateDebounced() } }
-    
-    // Output Devices
-    @Published var selectedOutputDevice: AudioDevice? { didSet { saveStateDebounced() } }
-    @Published var selectedMonitorDevice: AudioDevice? { didSet { saveStateDebounced() } }
-    
-    // Settings Reference
+    let deviceManager = DeviceManager()
+    let audioEngine = AudioEngine()
     let settings = AppSettings.shared
+    
+    @Published private(set) var state: MixerState {
+        didSet {
+            guard state != oldValue else { return }
+            saveDebounced()
+            if !isReconciling { reconcile() }
+        }
+    }
+    
+    let levelModel = LevelModel()
+    
+    /// Last error to show to the user (dismissible).
+    @Published var errorMessage: String?
     
     private var cancellables = Set<AnyCancellable>()
     private var saveWorkItem: DispatchWorkItem?
-
+    private var isReconciling = false
+    private var meterTimer: AnyCancellable?
+    private var engineRunning = false
+    private var appVisible = true
+    
     init() {
-        // Initialize AudioEngine with current settings
+        if let data = UserDefaults.standard.data(forKey: stateKey),
+           let saved = try? JSONDecoder().decode(MixerState.self, from: data) {
+            state = saved
+        } else {
+            state = MixerState()
+        }
+        
+        // Forward nested ObservableObject changes so views using them refresh.
+        audioEngine.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        deviceManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        
+        // Engine settings
         audioEngine.masterBoost = Float(settings.masterGain)
         audioEngine.monitorBoost = Float(settings.monitorGain)
+        audioEngine.limiterEnabled = settings.limiterEnabled
+        audioEngine.bufferFrames = UInt32(settings.latencyFrames)
+        settings.$latencyFrames.dropFirst()
+            .sink { [weak self] frames in
+                guard let self = self else { return }
+                // New buffer size takes effect when devices are reopened.
+                self.audioEngine.bufferFrames = UInt32(frames)
+                self.audioEngine.releaseAll()
+                self.reconcile()
+            }
+            .store(in: &cancellables)
+        audioEngine.setEchoParameters(time: settings.echoTime, feedback: settings.echoFeedback, mix: settings.echoMix)
+        Publishers.CombineLatest3(settings.$echoTime, settings.$echoFeedback, settings.$echoMix)
+            .dropFirst()
+            .sink { [weak self] t, f, m in self?.audioEngine.setEchoParameters(time: t, feedback: f, mix: m) }
+            .store(in: &cancellables)
+        settings.$masterGain.dropFirst()
+            .sink { [weak self] in self?.audioEngine.masterBoost = Float($0) }
+            .store(in: &cancellables)
+        settings.$monitorGain.dropFirst()
+            .sink { [weak self] in self?.audioEngine.monitorBoost = Float($0) }
+            .store(in: &cancellables)
+        settings.$limiterEnabled.dropFirst()
+            .sink { [weak self] in self?.audioEngine.limiterEnabled = $0 }
+            .store(in: &cancellables)
         
-        // Subscribe to Settings Changes
-        settings.$masterGain
-            .sink { [weak self] gain in
-                self?.audioEngine.masterBoost = Float(gain)
-            }
-            .store(in: &cancellables)
-            
-        settings.$monitorGain
-            .sink { [weak self] gain in
-                self?.audioEngine.monitorBoost = Float(gain)
-            }
-            .store(in: &cancellables)
-            
-        // Subscribe to device manager changes to restore state
+        // Devices that fail go offline individually; tell the user, keep everything else running.
+        audioEngine.onError = { [weak self] message in self?.report(message) }
+        
+        // Whenever the device list changes (launch, hot-plug, manual refresh), retry offline devices
+        // and re-apply the saved state.
         deviceManager.$inputDevices
             .combineLatest(deviceManager.$outputDevices)
-            .first() // Only restore once after devices are initially loaded
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in
-                self?.restoreState()
+                self?.audioEngine.clearOffline()
+                self?.reconcile()
             }
             .store(in: &cancellables)
-
-        // 2. Master Output Logic
-        $selectedOutputDevice
-            .removeDuplicates()
-            .sink { [weak self] device in
-                guard let self = self else { return }
-                
-                // --- Validation: Prevent Master == Monitor ---
-                if let newMaster = device, let currentMonitor = self.selectedMonitorDevice, newMaster.id == currentMonitor.id {
-                    print("Validation: Master and Monitor cannot be the same. Clearing Monitor selection.")
-                    DispatchQueue.main.async {
-                        self.selectedMonitorDevice = nil
-                    }
-                }
-                
-                guard let device = device else {
-                    print("Master Output cleared.")
-                    self.audioEngine.stop()
-                    return
-                }
-                
-                print("Setting Master Output to: \(device.name)")
-                do {
-                    try self.audioEngine.setMasterOutputDevice(device: device)
-                    if !self.selectedInputDevices.isEmpty {
-                        try self.audioEngine.start()
-                    }
-                    // Apply volume immediately after setting device
-                    self.setMasterVolume(self.masterVolume)
-                    self.toggleMasterMute() // Retrigger mute to apply state
-                    self.toggleMasterMute()
-                } catch {
-                    print("Error setting master output: \(error)")
-                }
-            }
-            .store(in: &cancellables)
-            
-        // 3. Monitor Output Logic
-        $selectedMonitorDevice
-            .removeDuplicates()
-            .sink { [weak self] device in
-                guard let self = self else { return }
-                
-                // --- Validation: Prevent Monitor == Master ---
-                if let newMonitor = device, let currentMaster = self.selectedOutputDevice, newMonitor.id == currentMaster.id {
-                    print("Validation: Monitor and Master cannot be the same. Clearing Monitor selection.")
-                    DispatchQueue.main.async {
-                        self.selectedMonitorDevice = nil
-                    }
-                    return
-                }
-                
-                if let device = device {
-                    print("Setting Monitor Output to: \(device.name)")
-                } else {
-                    print("Disabling Monitor Output")
-                }
-                
-                do {
-                    try self.audioEngine.setMonitorOutputDevice(device: device)
-                    // RESTART if we have active inputs
-                    if !self.selectedInputDevices.isEmpty {
-                        try self.audioEngine.start()
-                    }
-                    // Apply volume immediately after setting device
-                    self.setMonitorVolume(self.monitorVolume)
-                    self.toggleMonitorMute() // Retrigger mute
-                    self.toggleMonitorMute()
-                } catch {
-                    print("Error setting monitor output: \(error)")
-                }
-            }
-            .store(in: &cancellables)
+        
+        startMeters()
     }
     
-    // MARK: - Input Management
+    // MARK: - Queries
     
-    func toggleInput(_ device: AudioDevice) {
-        if selectedInputDevices.contains(device) {
-            // Remove
-            selectedInputDevices.remove(device)
-            audioEngine.removeInputDevice(device: device)
-        } else {
-            // Add
-            selectedInputDevices.insert(device)
-            
-            // Initialize volume if not set
-            if inputVolumes[device.id] == nil {
-                inputVolumes[device.id] = Float(settings.defaultVolume)
-            }
-            // Initialize mute state if not set
-            if inputMuted[device.id] == nil {
-                inputMuted[device.id] = false
-            }
-            
-            do {
-                try audioEngine.addInputDevice(device: device)
-                // Apply the stored volume immediately
-                updateInputVolume(for: device)
-                
-                // Ensure engine is running
-                if !audioEngine.isRunning {
-                    try audioEngine.start()
-                }
-            } catch {
-                print("Error adding input device: \(error)")
-                selectedInputDevices.remove(device)
-            }
-        }
+    func device(uid: String?, in list: [AudioDevice]) -> AudioDevice? {
+        guard let uid = uid else { return nil }
+        return list.first { $0.uid == uid }
     }
     
     func isSelected(_ device: AudioDevice) -> Bool {
-        return selectedInputDevices.contains(device)
+        state.selectedInputs.contains(device.uid)
     }
     
-    // MARK: - Volume & Mute Control
+    func settings(for device: AudioDevice) -> InputSettings {
+        state.inputs[device.uid] ?? InputSettings(volume: Float(settings.defaultVolume))
+    }
     
-    // Helper to calculate effective volume
-    private func updateInputVolume(for device: AudioDevice) {
-        let rawVol = inputVolumes[device.id] ?? Float(settings.defaultVolume)
-        let isMuted = inputMuted[device.id] ?? false
-        let effectiveVol = isMuted ? 0.0 : rawVol
-        audioEngine.setVolume(for: device, volume: effectiveVol)
+    func tag(for uid: String?) -> DeviceTag {
+        guard let uid = uid else { return DeviceTag() }
+        return state.tags[uid] ?? DeviceTag()
+    }
+    
+    var activeInputCount: Int {
+        selectedPresentInputs.filter { !audioEngine.isOffline($0.uid) }.count
+    }
+    
+    /// Selected inputs that are currently connected.
+    var selectedPresentInputs: [AudioDevice] {
+        deviceManager.inputDevices.filter { state.selectedInputs.contains($0.uid) }
+    }
+    
+    // MARK: Offline devices
+    
+    func offlineReason(forInput uid: String) -> String? { audioEngine.offline[uid] }
+    func offlineReason(forBus key: String) -> String? { audioEngine.offline[key] }
+    
+    /// Try an offline input/output again.
+    func retry(_ key: String) {
+        audioEngine.clearOffline(key)
+        errorMessage = nil
+        reconcile()
+    }
+    
+    /// Outputs a given bus may choose: everything not already used by another bus.
+    func availableOutputs(excluding busKey: String) -> [AudioDevice] {
+        var used = Set<String>()
+        if busKey != "master", let uid = state.master.uid { used.insert(uid) }
+        for slot in state.monitors where "mon:\(slot.id.uuidString)" != busKey {
+            if let uid = slot.uid { used.insert(uid) }
+        }
+        return deviceManager.outputDevices.filter { !used.contains($0.uid) }
+    }
+    
+    /// True if this input is audible and its device is also an output of the mixer (feedback loop).
+    func hasFeedbackRisk(_ device: AudioDevice) -> Bool {
+        guard isSelected(device) else { return false }
+        let s = settings(for: device)
+        if s.muted || s.volume == 0 { return false }
+        let outputUIDs = ([state.master.uid] + state.monitors.map { $0.uid }).compactMap { $0 }
+        return outputUIDs.contains(device.uid)
+    }
+    
+    // MARK: - Input actions
+    
+    func toggleInput(_ device: AudioDevice) {
+        var s = state
+        if let index = s.selectedInputs.firstIndex(of: device.uid) {
+            s.selectedInputs.remove(at: index)
+            audioEngine.clearOffline(device.uid)
+        } else {
+            s.selectedInputs.append(device.uid)
+            if s.inputs[device.uid] == nil {
+                s.inputs[device.uid] = InputSettings(volume: Float(settings.defaultVolume))
+            }
+        }
+        state = s
     }
     
     func setInputVolume(for device: AudioDevice, volume: Float) {
-        inputVolumes[device.id] = volume
-        // If muted, we update the stored value but don't apply it yet
-        if !(inputMuted[device.id] ?? false) {
-             audioEngine.setVolume(for: device, volume: volume)
-        }
+        updateInput(device) { $0.volume = volume }
     }
     
     func toggleInputMute(for device: AudioDevice) {
-        let current = inputMuted[device.id] ?? false
-        inputMuted[device.id] = !current
-        updateInputVolume(for: device)
+        updateInput(device) { $0.muted.toggle() }
     }
     
-    func isInputMuted(for device: AudioDevice) -> Bool {
-        if (inputMuted[device.id] ?? false) { return true }
-        // Also consider it muted if volume is 0 (for UI purposes)
-        return (inputVolumes[device.id] ?? 1.0) == 0.0
+    func toggleInputSolo(for device: AudioDevice) {
+        updateInput(device) { $0.solo.toggle() }
     }
     
-    func getInputVolume(for device: AudioDevice) -> Float {
-        return inputVolumes[device.id] ?? Float(settings.defaultVolume)
+    func setInputPan(for device: AudioDevice, pan: Float) {
+        updateInput(device) { $0.pan = pan }
     }
     
-    // --- Output Volume ---
+    private func updateInput(_ device: AudioDevice, _ change: (inout InputSettings) -> Void) {
+        var s = state
+        var entry = s.inputs[device.uid] ?? InputSettings(volume: Float(settings.defaultVolume))
+        change(&entry)
+        s.inputs[device.uid] = entry
+        state = s
+    }
     
+    // MARK: - Output actions
+    
+    func setMasterDevice(uid: String?) {
+        var s = state
+        s.master.uid = uid
+        state = s
+    }
     func setMasterVolume(_ volume: Float) {
-        masterVolume = volume
-        if !isMasterMuted {
-            audioEngine.setMasterVolume(volume: volume)
-        }
+        var s = state; s.master.volume = volume; state = s
     }
-    
     func toggleMasterMute() {
-        isMasterMuted.toggle()
-        audioEngine.setMasterVolume(volume: isMasterMuted ? 0.0 : masterVolume)
+        var s = state; s.master.muted.toggle(); state = s
     }
     
-    func setMonitorVolume(_ volume: Float) {
-        monitorVolume = volume
-        if !isMonitorMuted {
-            audioEngine.setMonitorVolume(volume: volume)
+    func toggleMasterEcho() {
+        var s = state; s.master.echo.toggle(); state = s
+    }
+    func toggleMonitorEcho(id: UUID) { updateMonitor(id) { $0.echo.toggle() } }
+    
+    func setMonitorDevice(id: UUID, uid: String?) { updateMonitor(id) { $0.uid = uid } }
+    func setMonitorVolume(id: UUID, _ volume: Float) { updateMonitor(id) { $0.volume = volume } }
+    func toggleMonitorMute(id: UUID) { updateMonitor(id) { $0.muted.toggle() } }
+    
+    private func updateMonitor(_ id: UUID, _ change: (inout MonitorSlot) -> Void) {
+        var s = state
+        guard let index = s.monitors.firstIndex(where: { $0.id == id }) else { return }
+        change(&s.monitors[index])
+        state = s
+    }
+    
+    // MARK: - Monitor source muting
+    
+    func isSourceMuted(monitor id: UUID, uid: String) -> Bool {
+        state.monitors.first { $0.id == id }?.mutedSources.contains(uid) ?? false
+    }
+    
+    func mutedSourceCount(monitor id: UUID) -> Int {
+        let present = Set(selectedPresentInputs.map { $0.uid })
+        return state.monitors.first { $0.id == id }?.mutedSources.filter { present.contains($0) }.count ?? 0
+    }
+    
+    func setSourceHeard(monitor id: UUID, uid: String, heard: Bool) {
+        updateMonitor(id) { slot in
+            slot.mutedSources.removeAll { $0 == uid }
+            if !heard { slot.mutedSources.append(uid) }
         }
     }
     
-    func toggleMonitorMute() {
-        isMonitorMuted.toggle()
-        audioEngine.setMonitorVolume(volume: isMonitorMuted ? 0.0 : monitorVolume)
+    var canAddMonitor: Bool { state.monitors.count < MixerLimits.maxMonitors }
+    
+    func addMonitor() {
+        guard canAddMonitor else { return }
+        var s = state
+        s.monitors.append(MonitorSlot())
+        state = s
+    }
+    
+    func removeMonitor(id: UUID) {
+        var s = state
+        s.monitors.removeAll { $0.id == id }
+        state = s
+    }
+    
+    // MARK: - Tags
+    
+    func setTag(uid: String, _ tag: DeviceTag) {
+        var s = state
+        var clean = tag
+        clean.text = String(tag.text.prefix(MixerLimits.maxTagLength))
+        if clean.isEmpty { s.tags.removeValue(forKey: uid) } else { s.tags[uid] = clean }
+        state = s
+    }
+    
+    // MARK: - Reset
+    
+    /// Deselects every input and output, removes extra monitors and resets all levels.
+    /// Tags are kept (they are labels, not mix settings).
+    func resetAll() {
+        var s = MixerState()
+        s.tags = state.tags
+        state = s
+    }
+    
+    // MARK: - Reconcile (state -> engine)
+    
+    private func reconcile() {
+        isReconciling = true
+        defer { isReconciling = false }
+        
+        let inputList = deviceManager.inputDevices
+        let outputList = deviceManager.outputDevices
+        
+        // --- Inputs ---
+        let presentInputs = Dictionary(inputList.map { ($0.uid, $0) }, uniquingKeysWith: { first, _ in first })
+        let wanted = Set(state.selectedInputs.filter { presentInputs[$0] != nil })
+        
+        for uid in audioEngine.activeInputUIDs where !wanted.contains(uid) {
+            audioEngine.removeInput(uid: uid)
+        }
+        for uid in state.selectedInputs
+        where wanted.contains(uid) && !audioEngine.isInputActive(uid: uid) && !audioEngine.isOffline(uid) {
+            guard let device = presentInputs[uid] else { continue }
+            do {
+                try audioEngine.addInput(device: device)
+            } catch {
+                // Only this device goes offline; the rest of the mixer keeps running.
+                audioEngine.markOffline(uid, reason: error.localizedDescription)
+                report("\"\(device.name)\" went offline: \(error.localizedDescription)")
+            }
+        }
+        
+        // Levels (volume / mute / solo / pan)
+        let active = state.selectedInputs.filter { audioEngine.isInputActive(uid: $0) }
+        let anySolo = active.contains { state.inputs[$0]?.solo == true }
+        for uid in active {
+            let s = state.inputs[uid] ?? InputSettings(volume: Float(settings.defaultVolume))
+            let silenced = s.muted || (anySolo && !s.solo)
+            audioEngine.setInput(uid: uid, volume: silenced ? 0 : s.volume, pan: s.pan)
+        }
+        
+        // --- Outputs ---
+        var usedOutputs = Set<String>()
+        
+        let masterDevice = audioEngine.isOffline("master") ? nil : device(uid: state.master.uid, in: outputList)
+        applyOutput(masterDevice, key: "master",
+                    apply: { try self.audioEngine.setMasterDevice($0) })
+        if let d = masterDevice { usedOutputs.insert(d.uid) }
+        audioEngine.setMasterLevel(volume: state.master.volume, muted: state.master.muted, echo: state.master.echo)
+        
+        let slotIDs = Set(state.monitors.map { $0.id })
+        for id in audioEngine.monitorIDs where !slotIDs.contains(id) {
+            audioEngine.removeMonitor(id: id)
+        }
+        for slot in state.monitors {
+            let key = "mon:\(slot.id.uuidString)"
+            var device = audioEngine.isOffline(key) ? nil : device(uid: slot.uid, in: outputList)
+            if let d = device, usedOutputs.contains(d.uid) { device = nil }   // never share a device
+            if let d = device { usedOutputs.insert(d.uid) }
+            applyOutput(device, key: key,
+                        apply: { try self.audioEngine.setMonitorDevice(id: slot.id, device: $0) })
+            audioEngine.setMonitorMutedSources(id: slot.id, Set(slot.mutedSources))
+            audioEngine.setMonitorLevel(id: slot.id, volume: slot.volume, muted: slot.muted, echo: slot.echo)
+        }
+    }
+    
+    private func applyOutput(_ device: AudioDevice?, key: String, apply: (AudioDevice?) throws -> Void) {
+        do {
+            try apply(device)
+        } catch {
+            // Only this output goes offline (with a Retry button); everything else keeps running.
+            audioEngine.markOffline(key, reason: error.localizedDescription)
+            report("\(device.map { "\"\($0.name)\"" } ?? "Output") went offline: \(error.localizedDescription)")
+        }
+    }
+    
+    private func report(_ message: String) {
+        print("⚠️ \(message)")
+        DispatchQueue.main.async { self.errorMessage = message }
+    }
+    
+    // MARK: - Meters
+    
+    /// Meters only run while audio is flowing AND the window is actually visible,
+    /// so an idle or hidden app does no per-frame work.
+    private func startMeters() {
+        audioEngine.$isRunning
+            .sink { [weak self] running in
+                self?.engineRunning = running
+                self?.updateMeterTimer()
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.didChangeOcclusionStateNotification)
+            .sink { [weak self] _ in
+                self?.appVisible = NSApplication.shared.occlusionState.contains(.visible)
+                self?.updateMeterTimer()
+            }
+            .store(in: &cancellables)
+    }
+    
+    private func updateMeterTimer() {
+        let shouldRun = engineRunning && appVisible
+        audioEngine.meters.isEnabled = shouldRun
+        if shouldRun {
+            if meterTimer == nil {
+                meterTimer = Timer.publish(every: 1.0 / 20.0, on: .main, in: .common)
+                    .autoconnect()
+                    .sink { [weak self] _ in self?.tickMeters() }
+            }
+        } else {
+            meterTimer = nil
+            _ = audioEngine.meters.drain()
+            if !levelModel.levels.isEmpty { levelModel.levels = [:] }
+        }
+    }
+    
+    private func tickMeters() {
+        let raw = audioEngine.meters.drain()
+        var next: [String: Float] = [:]
+        var changed = false
+        
+        for (key, peak) in raw {
+            // dBFS -> 0...1 over a 60 dB range, fast attack / slow release
+            let db = peak > 0.00001 ? 20 * log10(peak) : -120
+            let target = max(0, min(1, (db + 60) / 60))
+            let previous = levelModel.levels[key] ?? 0
+            let value = target > previous ? target : max(target, previous - 0.06)
+            let rounded = value < 0.01 ? 0 : value
+            next[key] = rounded
+            if abs(rounded - previous) > 0.004 { changed = true }
+        }
+        if Set(next.keys) != Set(levelModel.levels.keys) { changed = true }
+        if changed { levelModel.levels = next }
     }
     
     // MARK: - Persistence
     
-    private func saveState() {
-        let defaults = UserDefaults.standard
-        defaults.set(selectedOutputDevice?.id, forKey: Keys.masterOutputKey)
-        defaults.set(selectedMonitorDevice?.id, forKey: Keys.monitorOutputKey)
-        
-        // Convert AudioObjectID to String for Dictionary keys, and [UInt32] for Array
-        let selectedInputIDs = selectedInputDevices.map { $0.id }
-        defaults.set(selectedInputIDs, forKey: Keys.inputDevicesKey)
-        
-        let inputVolStrings = inputVolumes.mapKeys { $0.description }
-        defaults.set(inputVolStrings, forKey: Keys.inputVolumesKey)
-        
-        let inputMuteStrings = inputMuted.mapKeys { $0.description }
-        defaults.set(inputMuteStrings, forKey: Keys.inputMutesKey)
-        
-        defaults.set(masterVolume, forKey: Keys.masterVolumeKey)
-        defaults.set(isMasterMuted, forKey: Keys.isMasterMutedKey)
-        defaults.set(monitorVolume, forKey: Keys.monitorVolumeKey)
-        defaults.set(isMonitorMuted, forKey: Keys.isMonitorMutedKey)
-    }
-    
-    private func saveStateDebounced() {
+    private func saveDebounced() {
         saveWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.saveState()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, let data = try? JSONEncoder().encode(self.state) else { return }
+            UserDefaults.standard.set(data, forKey: stateKey)
         }
-        saveWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: workItem)
-    }
-    
-    private func restoreState() {
-        let defaults = UserDefaults.standard
-        
-        // Restore Master Output
-        if let savedID = defaults.object(forKey: Keys.masterOutputKey) as? AudioObjectID {
-            selectedOutputDevice = deviceManager.outputDevices.first { $0.id == savedID }
-            // Apply volume/mute if device found
-            if let _ = selectedOutputDevice {
-                self.masterVolume = defaults.float(forKey: Keys.masterVolumeKey)
-                self.isMasterMuted = defaults.bool(forKey: Keys.isMasterMutedKey)
-                // Force engine to apply (sink will trigger this)
-                self.setMasterVolume(self.masterVolume)
-                self.audioEngine.setMasterVolume(volume: self.isMasterMuted ? 0.0 : self.masterVolume)
-            }
-        }
-        
-        // Restore Monitor Output
-        if let savedID = defaults.object(forKey: Keys.monitorOutputKey) as? AudioObjectID {
-            selectedMonitorDevice = deviceManager.outputDevices.first { $0.id == savedID }
-            // Apply volume/mute if device found
-            if let _ = selectedMonitorDevice {
-                self.monitorVolume = defaults.float(forKey: Keys.monitorVolumeKey)
-                self.isMonitorMuted = defaults.bool(forKey: Keys.isMonitorMutedKey)
-                self.setMonitorVolume(self.monitorVolume)
-                self.audioEngine.setMonitorVolume(volume: self.isMonitorMuted ? 0.0 : self.monitorVolume)
-            }
-        }
-        
-        // Restore Input Devices
-        if let savedIDs = defaults.object(forKey: Keys.inputDevicesKey) as? [AudioObjectID] {
-            let savedVolumes = defaults.object(forKey: Keys.inputVolumesKey) as? [String: Float] ?? [:]
-            let savedMutes = defaults.object(forKey: Keys.inputMutesKey) as? [String: Bool] ?? [:]
-            
-            for savedID in savedIDs {
-                if let device = deviceManager.inputDevices.first(where: { $0.id == savedID }) {
-                    // This will trigger toggleInput and eventually addInputDevice
-                    // but we need to ensure the correct volume/mute is applied after add
-                    self.selectedInputDevices.insert(device)
-                    self.inputVolumes[device.id] = savedVolumes[device.id.description] ?? Float(settings.defaultVolume)
-                    self.inputMuted[device.id] = savedMutes[device.id.description] ?? false
-                    
-                    // Add to engine directly if not already there
-                    // Use new PUBLIC method to check existence
-                    if !audioEngine.isInputActive(deviceID: device.id) {
-                         do {
-                            try audioEngine.addInputDevice(device: device)
-                            self.updateInputVolume(for: device) // Apply stored vol/mute
-                        } catch {
-                            print("Error restoring input device \(device.name): \(error)")
-                        }
-                    }
-                }
-            }
-        }
+        saveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
     }
 }
-
-// Helper extension for dictionary key mapping
-private extension Dictionary where Key == AudioObjectID {
-    func mapKeys<NewKey: Hashable>(_ transform: (Key) throws -> NewKey) rethrows -> [NewKey: Value] {
-        var newDict = [NewKey: Value]()
-        for (key, value) in self {
-            newDict[try transform(key)] = value
-        }
-        return newDict
-    }
-}
-// Note: We don't need mapKeysBack unless we are parsing manually, but restoreState handles the loop.
